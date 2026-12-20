@@ -1,5 +1,5 @@
 tmate_ssh: 
-cf_tunnel: https://items-recommend-surgeon-get.trycloudflare.com
-ssh_password: fd6109c706777dd5
-started_at: 2026-12-20 06:48:53
-expires_minutes: 10
+cf_tunnel: https://demographic-timely-numeric-technical.trycloudflare.com
+ssh_password: 6146294726887efb
+started_at: 2026-12-20 07:06:58
+expires_minutes: 30
