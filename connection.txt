@@ -1,5 +1,5 @@
 tmate_ssh: 
-cf_tunnel: https://spine-blades-cradle-queen.trycloudflare.com
-ssh_password: c88b8345c9a3eaa5
-started_at: 2026-12-20 07:15:49
-expires_minutes: 30
+cf_tunnel: https://babies-accidents-alien-held.trycloudflare.com
+ssh_password: af24d4d5a480ca03
+started_at: 2026-12-20 13:03:16
+expires_minutes: 60
