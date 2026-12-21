@@ -1,5 +1,5 @@
 tmate_ssh: 
-cf_tunnel: https://que-unknown-hurricane-lift.trycloudflare.com
-ssh_password: 8308ce0df8da591d
-started_at: 2026-12-21 12:16:28
+cf_tunnel: https://sue-cruz-journalism-mirror.trycloudflare.com
+ssh_password: b8ad942aaa6f9fb7
+started_at: 2026-12-21 13:22:20
 expires_minutes: 360
