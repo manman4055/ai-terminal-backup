@@ -1,0 +1,19 @@
+playit tunnel dataplane health @ 2026-12-26T12:55:34Z run=51950325858
+verdict: FAIL agent=1.0.8 round=4
+--- playit.log tail ---
+[2m2026-12-26T12:54:58.538846Z[0m [32m INFO[0m [2mplayitd::daemon[0m[2m:[0m Starting playitd [3msocket_path[0m[2m=[0mSome("/run/playit/playitd.sock") [3msecret_path[0m[2m=[0mSome("/home/runner/workspace/playit.secret") [3mversion[0m[2m=[0m1.0.8
+[2m2026-12-26T12:54:58.669514Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::address_selector[0m[2m:[0m trying to establish tunnel connection [3maddr[0m[2m=[0m69.9.190.1:5525
+[2m2026-12-26T12:54:58.838501Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::address_selector[0m[2m:[0m got initial pong from tunnel server [3mpong[0m[2m=[0mPong { request_now: 1798289698669, server_now: 1798289698768, server_id: 1, data_center_id: 16, client_addr: 40.116.95.213:54414, tunnel_addr: 69.9.190.1:5525, session_expire_at: None }
+[2m2026-12-26T12:54:59.063506Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::connected_control[0m[2m:[0m register queued, waiting 1s
+[2m2026-12-26T12:55:00.233002Z[0m [33m WARN[0m [2mplayit_agent_core::agent_control::maintained_control[0m[2m:[0m session expired [3mreason[0m[2m=[0mSessionNotSetup
+[2m2026-12-26T12:55:00.456681Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::established_control[0m[2m:[0m authenticate control [3mlast_pong[0m[2m=[0mPong { request_now: 1798289698669, server_now: 1798289698768, server_id: 1, data_center_id: 16, client_addr: 40.116.95.213:54414, tunnel_addr: 69.9.190.1:5525, session_expire_at: None }
+[2m2026-12-26T12:55:00.456714Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::maintained_control[0m[2m:[0m send KeepAlive [3mtime_till_expire[0m[2m=[0m298538
+[2m2026-12-26T12:55:00.625184Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::established_control[0m[2m:[0m agent registered [3mdetails[0m[2m=[0mAgentRegistered { id: AgentSessionId { session_id: 30838, account_id: 3030372, agent_id: 7344154 }, expires_at: 1798289998994 }
+[2m2026-12-26T12:55:01.534963Z[0m [33m WARN[0m [2mplayit_agent_core::agent_control::maintained_control[0m[2m:[0m session expired [3mreason[0m[2m=[0mSessionNotSetup
+[2m2026-12-26T12:55:01.759292Z[0m [32m INFO[0m [2mplayit_agent_core::agent_control::established_control[0m[2m:[0m authenticate control [3mlast_pong[0m[2m=[0mPong { request_now: 1798289700456, server_now: 1798289700555, server_id: 1, data_center_id: 16, client_addr: 40.116.95.213:54414, tunnel_addr: 69.9.190.1:5525, session_expire_at: Some(1798289998994) }
+[2m2026-12-26T12:55:03.915000Z[0m [32m INFO[0m [2mplayit_agent_core::playit_agent[0m[2m:[0m udp channel requires auth, sent auth request
+[2m2026-12-26T12:55:04.083629Z[0m [32m INFO[0m [2mplayit_agent_core::playit_agent[0m[2m:[0m udp session details received
+[2m2026-12-26T12:55:16.954748Z[0m [32m INFO[0m [2mplayit_agent_core::playit_agent[0m[2m:[0m udp channel requires auth, sent auth request
+[2m2026-12-26T12:55:17.123314Z[0m [32m INFO[0m [2mplayit_agent_core::playit_agent[0m[2m:[0m udp session details received
+[2m2026-12-26T12:55:26.757611Z[0m [32m INFO[0m [2mplayit_agent_core::playit_agent[0m[2m:[0m udp channel requires auth, sent auth request
+[2m2026-12-26T12:55:26.926099Z[0m [32m INFO[0m [2mplayit_agent_core::playit_agent[0m[2m:[0m udp session details received

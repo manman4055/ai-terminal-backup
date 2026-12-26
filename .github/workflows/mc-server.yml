@@ -1,0 +1,1433 @@
+name: MC Server - Persistent (MCPE 0.14.3 + Java 1.14.4 互通)
+
+# 每小时接力 · 提前 5 分钟拉起下一棒 · 玩家仅断线几秒
+# 原理：新实例先在后台部署好并"就绪"，旧实例看到就绪后优雅退出并移交，
+#       新实例秒级启动服务器与 playit（地址随 secret 固定不变）。
+# 双服务端：Paper 1.14.4 (TCP 25565, 世界权威) + Nukkit 0.14.3 (UDP 19132)
+#           两端各挂 BridgeSync 插件，经 127.0.0.1:25566 直连同步
+#           方块/实体/玩家/聊天；基岩玩家从 playit 隧道进 Nukkit，
+#           Java 玩家从 playit Java 隧道进 Paper。
+on:
+  schedule:
+    # 低频兜底，防止自触发链断裂（自触发为主）
+    - cron: '10 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: '触发原因（relay=接力，manual=手动）'
+        required: false
+        default: 'manual'
+
+# 不用并发抢占：新旧实例需要短暂重叠完成交接，靠 handoff.json 协调避免冲突
+permissions:
+  contents: write
+env:
+  CYCLE_SEC: "10800"
+  DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}       # 接力周期：3 小时
+  HANDOFF_AT: "10500"      # 服务到第 2 小时 55 分钟触发下一棒（提前 5 分钟）
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }}
+    steps:
+      - name: 启动 MC 服务器并建立接力
+        run: |
+          set -uo pipefail
+          trap '' PIPE
+
+          RUN_ID="${GITHUB_RUN_ID}"
+          WORK="$HOME/workspace"
+          PM="$WORK/pm014"
+          PAPER="$WORK/paper"
+          BK_REPO="manman4055/ai-terminal-backup"
+          DISPATCH_URL="https://api.github.com/repos/manman4055/ai-terminal-backup/actions/workflows/mc-server.yml/dispatches"
+          API="https://api.github.com/repos/${BK_REPO}/contents"
+          mkdir -p "$WORK"
+
+          # ============ 通用：写文件到 backup 仓库（带乐观锁）============
+          # ⚠ 关键：内容一律先落到临时文件，再由 python 读文件生成 payload、curl --data-binary @file 发送。
+          # 绝不能把 base64 结果塞进命令行参数（python3 -c "...${b64}..."）：
+          # 存档一大就超过 ARG_MAX(2MB)，bash 报 "Argument list too long" 并以 exit 126 退出，
+          # 整个 step 判失败 → 服务端被杀 → 玩家"登录一下就看不到服务端"。
+          put_bk_file() {
+            local path="$1" file="$2" msg="$3"
+            local sha
+            sha=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" "${API}/${path}" \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('sha','') if isinstance(d,dict) else '')" 2>/dev/null)
+            python3 - "$file" "$msg" "${sha}" <<'PYEOF' > /tmp/bk_payload.json
+          import base64, json, sys
+          path, msg, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = base64.b64encode(open(path, 'rb').read()).decode()
+          payload = {'message': msg, 'content': data}
+          if sha:
+              payload['sha'] = sha
+          print(json.dumps(payload))
+          PYEOF
+            curl -s -X PUT -H "Authorization: Bearer ${GH_TOKEN}" "${API}/${path}" \
+              --data-binary @/tmp/bk_payload.json > /dev/null || true
+            rm -f /tmp/bk_payload.json
+          }
+
+          # ============ 通用：写文件到私有存档仓库（保存认领后的 playit 密钥）============
+          # ⚠ 跨仓操作：github.token 只作用于本公开仓，写私有存档仓必须用 DISPATCH_TOKEN（PAT）
+          put_save_file() {
+            local path="$1" file="$2" msg="$3"
+            local SAPI="https://api.github.com/repos/manman4055/ai-terminal-save-backup/contents"
+            local sha
+            sha=$(curl -s -H "Authorization: Bearer ${DISPATCH_TOKEN:-${GH_TOKEN}}" "${SAPI}/${path}" \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('sha','') if isinstance(d,dict) else '')" 2>/dev/null)
+            python3 - "$file" "$msg" "${sha}" <<'PYEOF' > /tmp/sv_payload.json
+          import base64, json, sys
+          path, msg, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = base64.b64encode(open(path, 'rb').read()).decode()
+          payload = {'message': msg, 'content': data}
+          if sha:
+              payload['sha'] = sha
+          print(json.dumps(payload))
+          PYEOF
+            curl -s -X PUT -H "Authorization: Bearer ${DISPATCH_TOKEN:-${GH_TOKEN}}" "${SAPI}/${path}" \
+              --data-binary @/tmp/sv_payload.json > /dev/null || true
+            rm -f /tmp/sv_payload.json
+          }
+
+          # ============ 清理私有存档仓旧的世界备份：只留最近 N 份时间戳副本 ============
+          prune_save_worlds() {
+            local keep="$1"
+            curl -s -H "Authorization: Bearer ${DISPATCH_TOKEN:-${GH_TOKEN}}" \
+              "https://api.github.com/repos/manman4055/ai-terminal-save-backup/contents/worlds" 2>/dev/null \
+              | python3 -c "
+          import sys, json
+          try:
+              items = json.load(sys.stdin)
+          except Exception:
+              items = []
+          if isinstance(items, dict):
+              items = []
+          files = sorted([i for i in items if isinstance(i, dict) and i.get('type') == 'file' and i.get('name','').startswith('dual-')], key=lambda i: i['name'])
+          total = sum(i.get('size', 0) for i in files)
+          keep_n = int('${keep}')
+          if total > 900 * 1024 * 1024:
+              keep_n = min(keep_n, 4)
+          for i in files[:-keep_n] if len(files) > keep_n else []:
+              print(i['name'] + ' ' + i['sha'])
+          " | while read -r wname wsha; do
+              [ -n "$wsha" ] || continue
+              curl -s -X DELETE -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/manman4055/ai-terminal-save-backup/contents/worlds/${wname}" \
+                -d "{\"message\":\"prune old world backup ${wname}\",\"sha\":\"${wsha}\"}" > /dev/null || true
+              echo "已清理旧备份 worlds/${wname}"
+            done
+          }
+
+          write_bk() {
+            local path="$1" content="$2"
+            local tmp="/tmp/bk_content_$$"
+            printf '%s' "$content" > "$tmp"
+            put_bk_file "$path" "$tmp" "update ${path}"
+            rm -f "$tmp"
+          }
+
+          # ============ 通用：写完整诊断（进程/端口/完整日志）到 diag.txt ============
+          write_diag() {
+            local content
+            content=$(python3 - <<'PYEOF'
+          import json, time, subprocess, os
+          def tail(path, n=40):
+              try:
+                  with open(path, 'r', errors='ignore') as f:
+                      lines = f.read().splitlines()
+                  return "\n".join(lines[-n:])
+              except Exception as e:
+                  return "(no file: %s)" % e
+          def cmd(c):
+              try:
+                  return subprocess.getoutput(c)[:600]
+              except Exception as e:
+                  return str(e)
+          def players_dump():
+              import glob, gzip, struct
+              base = os.path.expanduser("~/workspace/pm014/players")
+              files = sorted(glob.glob(base + "/*.dat"))
+              lines = ["dir=%s count=%d" % (base, len(files))]
+              for p in files[-8:]:
+                  info = os.path.basename(p) + " size=%d" % os.path.getsize(p)
+                  try:
+                      raw = gzip.open(p, 'rb').read()
+                      ip = raw.find(b'\x00\x03Pos')
+                      if ip >= 0:
+                          st = ip + 5
+                          ln = struct.unpack('>i', raw[st+1:st+5])[0]
+                          vals = struct.unpack('>%dd' % ln, raw[st+5:st+5+8*ln])
+                          info += " Pos=%s" % (",".join("%.1f" % v for v in vals))
+                      for nm in (b'SpawnX', b'SpawnY', b'SpawnZ'):
+                          j = raw.find(b'\x03' + struct.pack('>H', len(nm)) + nm)
+                          if j >= 0:
+                              v = struct.unpack('>i', raw[j+3+len(nm):j+7+len(nm)])[0]
+                              info += " %s=%d" % (nm.decode(), v)
+                  except Exception as e:
+                      info += " ERR=%r" % (e,)
+                  lines.append(info)
+              return "\n".join(lines)
+          d = {
+              "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "java_procs": cmd("pgrep -af 'java.*(Nukkit|paper)' || true"),
+              "playit_procs": cmd("pgrep -af '[p]layit' || true"),
+              "udp_listen": cmd("ss -lunp 2>/dev/null | grep -E '19132|19133' || true"),
+              "tcp_listen": cmd("ss -ltnp 2>/dev/null | grep -E '25565|25566' || true"),
+              "sync_link": cmd("grep -a 'BridgeSync' /tmp/pm.log | tail -4; grep -a 'BridgeSync' /tmp/paper.log | tail -4; echo '--- chunk-broadcast ---'; grep -aE '区块广播|应用区块失败' /tmp/pm.log | tail -8; echo '--- bedrock-join ---'; grep -a 'YUMAN' /tmp/pm.log | tail -6"),
+              "pm_log_tail": tail("/tmp/pm.log", 40),
+              "paper_log_tail": tail("/tmp/paper.log", 40),
+              "playit_log_tail": tail("/tmp/playit.log", 45),
+              "ipc_out": tail("/tmp/ipc_out.txt", 10),
+              "sniff_log": tail("/tmp/sniff.log", 200),
+              "players_dump": players_dump(),
+              "pack_info": cmd("ls -l /tmp/mc-world.tar /tmp/mc-world.pack 2>/dev/null | awk '{print $5, $9}' | tr '\\n' ' ' || true"),
+              "pm_log_key": cmd("grep -aE 'joined|left|logged|kicked|Save|save|ERROR|Exception|player|Player' /tmp/pm.log | tail -25 || true"),
+              "paper_log_key": cmd("grep -aE 'joined|logged|Done|ERROR|Exception|BridgeSync|Saving' /tmp/paper.log | tail -25 || true"),
+          }
+          print(json.dumps(d, ensure_ascii=False, indent=1))
+          PYEOF
+          )
+            write_bk diag.txt "$content"
+          }
+
+          # ============ 通用：读 backup 仓库文件字段 ============
+          get_field() {
+            local field="$1"
+            curl -s -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" \
+              "${API}/handoff.json?ref=main" 2>/dev/null \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('${field}',''))" 2>/dev/null
+          }
+
+          # ============ 通用：设置 handoff 状态 ============
+          set_handoff() {
+            local active="$1" ready="$2"
+            local content
+            content=$(python3 -c "
+          import json,time
+          print(json.dumps({'active':'${active}','ready':'${ready}','ts':int(time.time())}))
+          ")
+            write_bk handoff.json "$content"
+          }
+
+          # ============ 通用：判断某个 run 是否还活着 ============
+          run_alive() {
+            local rid="$1"
+            [ -z "$rid" ] && return 1
+            local st
+            st=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/manman4055/ai-terminal/actions/runs/${rid}" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null)
+            [ "$st" = "in_progress" ] || [ "$st" = "queued" ]
+          }
+
+          # ============ 通用：向两个服务端控制台发命令（start_all 里 exec 8/9> FIFO）============
+          console_cmd() {
+            if [ -p /tmp/nuk.fifo ]; then
+              printf '%s\n' "$1" >&9 2>/dev/null || true
+            fi
+            if [ -p /tmp/paper.fifo ]; then
+              printf '%s\n' "$1" >&8 2>/dev/null || true
+            fi
+          }
+
+          # ============ 存档内容指纹（只看内容，不看时间戳；含双端世界）============
+          world_fingerprint() {
+            python3 - "$WORK" <<'PYEOF'
+          import hashlib, os, sys
+          root = sys.argv[1]
+          h = hashlib.sha1()
+          for sub in ('pm014/worlds', 'pm014/players', 'paper/world', 'paper/world_nether'):
+              base = os.path.join(root, sub)
+              for dirpath, dirnames, filenames in os.walk(base):
+                  dirnames.sort()
+                  for fn in sorted(filenames):
+                      p = os.path.join(dirpath, fn)
+                      try:
+                          with open(p, 'rb') as f:
+                              digest = hashlib.sha1(f.read()).digest()
+                          h.update(os.path.relpath(p, root).encode())
+                          h.update(digest)
+                      except Exception:
+                          pass
+          print(h.hexdigest())
+          PYEOF
+          }
+
+          # ============ 通用：备份双端存档（Nukkit worlds/players + Paper world）============
+          # 压缩策略：xz -9e（CPU 换体积，机器性能富余），无 xz 时退回 gzip -9。
+          # 存档按"内容指纹"去重：内容没变就不重复提交，避免仓库被同一份存档撑爆。
+          backup_world() {
+            [ -d "$PM/worlds" ] || return 0
+            # 先让两个服务端把在线玩家位置/背包和区块落盘（控制台命令都是 save-all）
+            console_cmd save-all || true
+            sleep 2
+            local items=""
+            for it in pm014/worlds pm014/players pm014/server.properties pm014/nukkit.yml paper/world paper/world_nether paper/server.properties paper/plugins/BridgeSync; do
+              [ -e "$WORK/$it" ] && items="$items $it"
+            done
+            [ -n "$items" ] || return 0
+            tar -cf /tmp/mc-world.tar -C "$WORK" $items 2>/dev/null || return 0
+
+            # 内容指纹对比：一致则跳过上传（仓库体积保护）
+            local fp prev
+            fp=$(world_fingerprint 2>/dev/null | tail -1)
+            prev=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" \
+              "${API}/world-fingerprint.txt?ref=main" 2>/dev/null | head -1 | tr -d '\r\n ')
+            if [ -n "$fp" ] && [ "$fp" = "$prev" ]; then
+              echo "存档内容无变化，跳过本次上传 (fp=${fp:0:12})"
+              return 0
+            fi
+
+            # 压缩并上传
+            local raw pack
+            raw=$(stat -c%s /tmp/mc-world.tar 2>/dev/null || echo 0)
+            if command -v xz >/dev/null 2>&1; then
+              xz -9e -T2 -c /tmp/mc-world.tar > /tmp/mc-world.pack 2>/dev/null || return 0
+              put_bk_file "dual-world.xz" /tmp/mc-world.pack "world backup (xz-9e, dual)"
+              PACK_FMT="xz"
+            else
+              gzip -9 -c /tmp/mc-world.tar > /tmp/mc-world.pack 2>/dev/null || return 0
+              put_bk_file "dual-world.gz" /tmp/mc-world.pack "world backup (gzip-9, dual)"
+              PACK_FMT="gzip"
+            fi
+            pack=$(stat -c%s /tmp/mc-world.pack 2>/dev/null || echo 0)
+            echo "存档已备份 [${PACK_FMT}] 原始=${raw}B 压缩后=${pack}B 压缩率=$(awk -v a="$pack" -v b="$raw" 'BEGIN{printf "%.1f%%", (b>0? a*100/b : 0)}')"
+            # 时间戳副本 → 私有存档仓（保留最近 8 份；总量超 900MB 自动缩到 4 份）
+            local stamp
+            stamp=$(date -u +%Y%m%d-%H%M)
+            put_save_file "worlds/dual-${stamp}.${PACK_FMT}" /tmp/mc-world.pack "world backup ${stamp}"
+            prune_save_worlds 8
+            [ -n "$fp" ] && write_bk "world-fingerprint.txt" "$fp" || true
+          }
+
+          # ============ 修正世界出生点：旧值 (128,70,128) 在海中央，移到雪原陆地 (100,70,68) ============
+          fix_spawn() {
+            local lvl="$PM/worlds/world/level.dat"
+            [ -f "$lvl" ] || return 0
+            python3 - "$lvl" <<'PYEOF'
+          import sys, gzip, struct
+          p = sys.argv[1]
+          raw = gzip.open(p, 'rb').read()
+          def field_off(buf, name, expect):
+              pat = b'\x03' + struct.pack('>H', len(name)) + name.encode() + struct.pack('>i', expect)
+              i = buf.find(pat)
+              return (i + 3 + len(name)) if i >= 0 else -1
+          if field_off(raw, 'SpawnX', 128) >= 0 and field_off(raw, 'SpawnZ', 128) >= 0:
+              out = bytearray(raw)
+              for name, old, new in (('SpawnX', 128, 100), ('SpawnY', 70, 70), ('SpawnZ', 128, 68)):
+                  off = field_off(out, name, old)
+                  if off >= 0:
+                      out[off:off+4] = struct.pack('>i', new)
+              with gzip.open(p, 'wb') as f:
+                  f.write(bytes(out))
+              print('SPAWN_FIXED -> 100,70,68')
+          else:
+              print('SPAWN_SKIP')
+          PYEOF
+          }
+
+          # ============ 恢复存档（按魔数自动识别 xz / zstd / gzip，兼容历史包）============
+          # dual-world.* = 双端存档（WORK 相对路径），mc-world.* = 旧单 Nukkit 存档（兜底兼容）
+          restore_world() {
+            local cand fmt ok=0
+            for cand in dual-world.xz dual-world.gz mc-world.xz mc-world.gz mc-world.tar.gz; do
+              curl -s -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" \
+                "${API}/${cand}?ref=main" -o /tmp/world.dl 2>/dev/null || true
+              [ -s /tmp/world.dl ] || continue
+              fmt=$(python3 - /tmp/world.dl <<'PYEOF'
+          import sys
+          try:
+              head = open(sys.argv[1], 'rb').read(6)
+          except Exception:
+              head = b''
+          if head[:6] == b'\xfd7zXZ\x00':
+              print('xz')
+          elif head[:4] == b'\x28\xb5\x2f\xfd':
+              print('zstd')
+          elif head[:2] == b'\x1f\x8b':
+              print('gzip')
+          else:
+              print('')
+          PYEOF
+              )
+              [ -n "$fmt" ] || continue
+              mkdir -p "$PM" "$PAPER"
+              # dual-world.* 为 WORK 相对路径；旧 mc-world.* 为 Nukkit 目录相对路径
+              local dest="$WORK"
+              case "$cand" in mc-world.*) dest="$PM" ;; esac
+              case "$fmt" in
+                xz)   xz -dc /tmp/world.dl 2>/dev/null | tar -xf - -C "$dest" 2>/dev/null ;;
+                zstd) zstd -dc /tmp/world.dl 2>/dev/null | tar -xf - -C "$dest" 2>/dev/null ;;
+                gzip) gzip -dc /tmp/world.dl 2>/dev/null | tar -xf - -C "$dest" 2>/dev/null ;;
+              esac && { echo "存档已恢复（格式 ${fmt}，来源 ${cand}）"; ok=1; break; }
+            done
+            [ "$ok" = "1" ] || echo "无可用存档，创建新世界"
+            fix_spawn || true
+          }
+
+          # ============ 部署（不含启动）—— 换成 Nukkit 0.14.3 + Java 8（实测稳定到 Done）============
+          deploy_all() {
+            echo "--- 准备 Java 8（Nukkit 0.14.3 唯一稳定环境）---"
+            JAVADIR="$WORK/jre8"
+            if [ ! -x "$JAVADIR/bin/java" ]; then
+              curl -sL -o /tmp/jre8.tar.gz "https://api.adoptium.net/v3/binary/latest/8/ga/linux/x64/jre/hotspot/normal/eclipse"
+              mkdir -p "$JAVADIR" && tar -xzf /tmp/jre8.tar.gz -C "$JAVADIR" --strip-components=1
+            fi
+            JAVA="$JAVADIR/bin/java"
+            "$JAVA" -version 2>&1 | head -1
+
+            echo "--- 获取 Nukkit 0.14.3（优先从备份仓库拉已打补丁的包，秒级就绪）---"
+            mkdir -p "$PM"
+            if [ ! -f "$PM/Nukkit-0.14.3.jar" ]; then
+              if curl -sL --max-time 120 -o "$PM/Nukkit-0.14.3.jar" \
+                   "https://raw.githubusercontent.com/manman4055/ai-terminal-backup/main/Nukkit-0.14.3.jar" \
+                 && unzip -t "$PM/Nukkit-0.14.3.jar" >/dev/null 2>&1; then
+                echo "已从备份仓库拉取打好补丁的包，跳过下载与补丁步骤"
+              else
+                echo "备份仓库无可用包，走原路下载"
+                curl -sL -o "$PM/Nukkit-0.14.3.jar" "https://legacyminecraftpe.github.io/LegacyServerSoftware/assets/versions/nukkit/Nukkit-0.14.3.jar"
+              fi
+            fi
+            # ===== 关键修复：关闭 RakNet portChecking =====
+            # Nukkit 0.14.3 的 RakNet 会话管理器默认 portChecking=true，会校验
+            # 客户端握手包里的 serverPort 是否等于服务端监听端口。playit 隧道下
+            # 客户端填的是公网端口(如 43355)，与服务端 19132 不一致 → 握手第二步
+            # 被直接丢弃 → 表现为"能看到 motd 但进不去"。改字节码把默认值 true->false。
+            # 幂等：已改过则 pattern 不存在，自动跳过。
+            python3 - "$PM/Nukkit-0.14.3.jar" <<'PYEOF'
+          import sys, zipfile, shutil, os
+          path = sys.argv[1]
+          tmp = path + '.new'
+          target = 'cn/nukkit/raknet/server/SessionManager.class'
+          pat = bytes([0x2a, 0x04, 0xb5, 0x00, 0x10])  # aload_0, iconst_1(true), putfield portChecking
+          changed = False
+          zf = zipfile.ZipFile(path, 'r')
+          zo = zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED)
+          for item in zf.infolist():
+              data = zf.read(item.filename)
+              if item.filename == target:
+                  pos = data.find(pat)
+                  if pos >= 0:
+                      b = bytearray(data)
+                      b[pos + 1] = 0x03  # iconst_1 -> iconst_0 (false)
+                      data = bytes(b)
+                      changed = True
+                      print('PATCH portChecking->false @', pos)
+              zo.writestr(item, data)
+          zf.close()
+          zo.close()
+          if changed:
+              shutil.move(tmp, path)
+              print('PATCH_OK')
+          else:
+              os.remove(tmp)
+              print('PATCH_SKIP(already patched)')
+          PYEOF
+            # ===== 容错补丁：blockAddress(String,int) 改为空方法 =====
+            # Nukkit 0.14.3 收到坏包/解析异常/单 IP 包量超 1000 会把该 IP 屏蔽
+            # 300 秒（"Blocked ... for 300 seconds"），隧道抖动时玩家被误封。
+            # 改字节码把 blockAddress 方法体替换为单条 return：坏包只丢当前包，
+            # 会话保持，客户端重传即恢复。/ban-ip 等永久屏蔽一并失效（私服可接受）。
+            # 幂等：方法体已是 return 则跳过。
+            python3 - "$PM/Nukkit-0.14.3.jar" <<'PYEOF'
+          import sys, zipfile, shutil, os
+          path = sys.argv[1]
+          tmp = path + '.tol'
+          TARGET = 'cn/nukkit/raknet/server/SessionManager.class'
+          METHOD_NAME = 'blockAddress'
+          METHOD_DESC = '(Ljava/lang/String;I)V'
+
+          def parse_constpool_utf8(data):
+              count = int.from_bytes(data[8:10], 'big')
+              pos = 10
+              utf8 = {}
+              i = 1
+              while i < count:
+                  tag = data[pos]
+                  if tag == 1:
+                      ln = int.from_bytes(data[pos+1:pos+3], 'big')
+                      utf8[i] = data[pos+3:pos+3+ln]
+                      pos += 3 + ln
+                      i += 1
+                  elif tag in (7, 8, 16, 19, 20):
+                      pos += 3; i += 1
+                  elif tag == 15:
+                      pos += 4; i += 1
+                  elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                      pos += 5; i += 1
+                  elif tag in (5, 6):
+                      pos += 9; i += 2
+                  else:
+                      raise ValueError('unknown cp tag %d' % tag)
+              return utf8, pos
+
+          def patch_class(data):
+              utf8, pos = parse_constpool_utf8(data)
+              pos += 6  # access, this, super
+              nif = int.from_bytes(data[pos:pos+2], 'big'); pos += 2 + nif * 2
+              nf = int.from_bytes(data[pos:pos+2], 'big'); pos += 2
+              for _ in range(nf):
+                  pos += 6
+                  na = int.from_bytes(data[pos:pos+2], 'big'); pos += 2
+                  for _a in range(na):
+                      pos += 2
+                      alen = int.from_bytes(data[pos:pos+4], 'big'); pos += 4 + alen
+              nm = int.from_bytes(data[pos:pos+2], 'big'); pos += 2
+              for _ in range(nm):
+                  pos += 2  # access
+                  name_i = int.from_bytes(data[pos:pos+2], 'big'); pos += 2
+                  desc_i = int.from_bytes(data[pos:pos+2], 'big'); pos += 2
+                  name = utf8.get(name_i, b'').decode('utf8', 'replace')
+                  desc = utf8.get(desc_i, b'').decode('utf8', 'replace')
+                  na = int.from_bytes(data[pos:pos+2], 'big'); pos += 2
+                  patched = False
+                  for _a in range(na):
+                      aname_i = int.from_bytes(data[pos:pos+2], 'big')
+                      a_start = pos
+                      pos += 2
+                      alen = int.from_bytes(data[pos:pos+4], 'big'); pos += 4
+                      if (name == METHOD_NAME and desc == METHOD_DESC
+                              and utf8.get(aname_i, b'') == b'Code'):
+                          # Code: u2 max_stack, u2 max_locals, u4 code_length, code,
+                          #       u2 exception_table_length, u2 attributes_count
+                          max_stack = data[a_start+6:a_start+8]
+                          max_locals = data[a_start+8:a_start+10]
+                          if alen == 13 and data[a_start+14:a_start+15] == b'\xb1':
+                              continue  # already patched to no-op
+                          body = (max_stack + max_locals
+                                  + (1).to_bytes(4, 'big')   # code_length = 1
+                                  + b'\xb1'                  # return
+                                  + (0).to_bytes(2, 'big')   # exception_table_length = 0
+                                  + (0).to_bytes(2, 'big'))  # attributes_count = 0
+                          new_attr = (data[a_start:a_start+2]
+                                      + (len(body)).to_bytes(4, 'big')
+                                      + body)
+                          data = data[:a_start] + new_attr + data[a_start + 6 + alen:]
+                          patched = True
+                          pos = a_start + len(new_attr)
+                      else:
+                          pos += alen
+                  if patched:
+                      return data, True
+              return data, False
+
+          changed = False
+          zf = zipfile.ZipFile(path, 'r')
+          zo = zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED)
+          for item in zf.infolist():
+              data = zf.read(item.filename)
+              if item.filename == TARGET:
+                  data, ok = patch_class(data)
+                  if ok:
+                      changed = True
+                      print('PATCH blockAddress(String,int) -> no-op')
+                  else:
+                      print('PATCH_SKIP(blockAddress already no-op or not found)')
+              zo.writestr(item, data)
+          zf.close(); zo.close()
+          if changed:
+              shutil.move(tmp, path)
+              print('PATCH_OK')
+          else:
+              os.remove(tmp)
+          PYEOF
+            # Nukkit Session.java: (!this.isActive && (this.lastUpdate + 10000) < time)
+            # 会话 10 秒收不到客户端任何包就断开。playit 隧道突发丢包时手机回传
+            # 的 ACK 丢失 → 进服十几秒被踢。改字节码 sipush 10000 -> 30000（30 秒）。
+            # 幂等：已改过则 pattern 不存在，自动跳过；替换位置数非 1 时不动并告警。
+            python3 - "$PM/Nukkit-0.14.3.jar" <<'PYEOF'
+          import sys, zipfile, shutil, os
+          path = sys.argv[1]
+          tmp = path + '.new'
+          target = 'cn/nukkit/raknet/server/Session.class'
+          pat = bytes([0x11, 0x27, 0x10])  # sipush 10000
+          rep = bytes([0x11, 0x75, 0x30])  # sipush 30000
+          changed = False
+          zf = zipfile.ZipFile(path, 'r')
+          zo = zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED)
+          for item in zf.infolist():
+              data = zf.read(item.filename)
+              if item.filename == target:
+                  cnt = data.count(pat)
+                  if cnt == 1:
+                      data = data.replace(pat, rep)
+                      changed = True
+                      print('PATCH session timeout 10000->30000')
+                  elif data.count(rep) > 0:
+                      print('PATCH_SKIP(already patched)')
+                  else:
+                      print('PATCH_WARN sipush10000 count=%d, skip' % cnt)
+              zo.writestr(item, data)
+          zf.close()
+          zo.close()
+          if changed:
+              shutil.move(tmp, path)
+              print('PATCH_OK')
+          else:
+              os.remove(tmp)
+          PYEOF
+            # 改 /version 显示的代号：Nukkit.CODENAME「蘋果(Apple)派(Pie)」→「水(Water)派(Pie)」
+            # 字符串在常量池，长度不同不能原地替换，需解析常量池重建该条目（引用走索引，变长安全）。
+            # 幂等：已是新代号则跳过；找不到旧代号则告警跳过。
+            python3 - "$PM/Nukkit-0.14.3.jar" <<'PYEOF'
+          import sys, zipfile, shutil, os
+          path = sys.argv[1]
+          tmp = path + '.new'
+          target = 'cn/nukkit/Nukkit.class'
+          OLD = '蘋果(Apple)派(Pie)'.encode('utf-8')
+          NEW = '水(Water)派(Pie)'.encode('utf-8')
+          def patch_class(data):
+              count = int.from_bytes(data[8:10], 'big')
+              pos = 10
+              entries = []
+              i = 1
+              while i < count:
+                  tag = data[pos]
+                  if tag == 1:
+                      ln = int.from_bytes(data[pos+1:pos+3], 'big')
+                      entries.append((tag, data[pos+3:pos+3+ln]))
+                      pos += 3 + ln
+                      i += 1
+                  elif tag in (7, 8, 16, 19, 20):
+                      entries.append((tag, data[pos+1:pos+3])); pos += 3; i += 1
+                  elif tag == 15:
+                      entries.append((tag, data[pos+1:pos+4])); pos += 4; i += 1
+                  elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                      entries.append((tag, data[pos+1:pos+5])); pos += 5; i += 1
+                  elif tag in (5, 6):
+                      entries.append((tag, data[pos+1:pos+9])); pos += 9; i += 2
+                  else:
+                      raise ValueError('unknown cp tag %d' % tag)
+              out = bytearray(data[:10])
+              changed = False
+              for tag, payload in entries:
+                  if tag == 1 and payload == OLD:
+                      payload = NEW
+                      changed = True
+                  if tag == 1:
+                      out += bytes([tag]) + len(payload).to_bytes(2, 'big') + payload
+                  else:
+                      out += bytes([tag]) + payload
+              out += data[pos:]
+              return bytes(out), changed
+          changed = False
+          zf = zipfile.ZipFile(path, 'r')
+          zo = zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED)
+          for item in zf.infolist():
+              data = zf.read(item.filename)
+              if item.filename == target:
+                  if NEW in data:
+                      print('PATCH_SKIP(codename already WaterPie)')
+                  elif OLD in data:
+                      data, ok = patch_class(data)
+                      if ok:
+                          changed = True
+                          print('PATCH codename -> 水(Water)派(Pie)')
+                      else:
+                          print('PATCH_WARN codename not patched')
+                  else:
+                      print('PATCH_WARN codename string not found')
+              zo.writestr(item, data)
+          zf.close()
+          zo.close()
+          if changed:
+              shutil.move(tmp, path)
+              print('PATCH_OK')
+          else:
+              os.remove(tmp)
+          PYEOF
+            # 把打好补丁的 jar 回传备份仓库：下一棒直接拉取，跳过下载+补丁
+            if [ -f "$PM/Nukkit-0.14.3.jar" ] && unzip -t "$PM/Nukkit-0.14.3.jar" >/dev/null 2>&1; then
+              put_bk_file "Nukkit-0.14.3.jar" "$PM/Nukkit-0.14.3.jar" "patched nukkit jar" || true
+            fi
+            # 首次启动预置语言配置，避免卡在交互选语言
+            [ -f "$PM/nukkit.yml" ] || printf "settings:\n  language: eng\n  motd: 'MCPE 0.14.3 Server'\n  spawn-protection: 16\n" > "$PM/nukkit.yml"
+            [ -f "$PM/server.properties" ] || printf "motd=MCPE 0.14.3 Server\nserver-port=19132\nmax-players=20\n" > "$PM/server.properties"
+            # 服务器代号统一改为 WaterPie（水派）：无论文件是预置还是随存档恢复，都强制覆盖
+            sed -i "s/^  motd: .*/  motd: 'WaterPie'/" "$PM/nukkit.yml" 2>/dev/null || true
+            sed -i 's/^motd=.*/motd=WaterPie/' "$PM/server.properties" 2>/dev/null || true
+            # 区块平滑加载（2026-12-26 用户反馈进服瞬间卡死/app崩溃）：
+            # 只等 1 个区块就放玩家进世界（出生生物由 BridgeSync 首刷），
+            # 之后每 tick 最多发 1 个区块（小包慢喂），避免区块洪峰压死手机客户端
+            grep -q '^chunk-sending:' "$PM/nukkit.yml" || printf "\nchunk-sending:\n  per-tick: 1\n  spawn-threshold: 16\n" >> "$PM/nukkit.yml"
+            sed -i 's/^  per-tick:.*/  per-tick: 1/; s/^  spawn-threshold:.*/  spawn-threshold: 16/' "$PM/nukkit.yml" 2>/dev/null || true
+
+            echo "--- 部署 Paper 1.14.4（Java 版服务端，世界权威）---"
+            mkdir -p "$PAPER"
+            # 下载带完整性校验（>1MB）与重试，防止拿到 404/截断文件导致 Java 端起不来
+            paper_ok() { [ -f "$PAPER/paper-1.14.4.jar" ] && [ "$(stat -c%s "$PAPER/paper-1.14.4.jar" 2>/dev/null || echo 0)" -gt 1000000 ]; }
+            if ! paper_ok; then
+              for _i in 1 2 3 4; do
+                curl -sL --fail -o "$PAPER/paper-1.14.4.jar" \
+                  "https://raw.githubusercontent.com/manman4055/bridge/main/dist/paper-1.14.4.jar" && paper_ok && break
+                sleep 6
+              done
+            fi
+            paper_ok || echo "WARN: paper jar still invalid after retries" 
+            printf 'eula=true\n' > "$PAPER/eula.txt"
+            # Paper 触发 restart 时默认找 ./start.sh，没有就打印后停服。
+            # 提供重启脚本让假死/崩溃后能自动拉起（spigot 默认 restart-script 位置）。
+            cat > "$PAPER/start.sh" <<'EOF'
+          #!/bin/bash
+          cd "$(dirname "$0")"
+          exec "$JAVA" -Xms512M -Xmx2048M -jar paper-1.14.4.jar nogui
+          EOF
+            chmod +x "$PAPER/start.sh"
+            if [ ! -f "$PAPER/server.properties" ]; then
+              printf "online-mode=false\nserver-port=25565\nmotd=Java 1.14.4 <-> MCPE 0.14.3\nmax-players=20\nspawn-protection=0\nview-distance=8\nallow-nether=true\nlevel-type=default\ndifficulty=easy\npvp=true\n" > "$PAPER/server.properties"
+            fi
+
+            echo "--- 部署 BridgeSync 双端插件（服务端直连同步链路 :25566）---"
+            mkdir -p "$PM/plugins/BridgeSync" "$PAPER/plugins/BridgeSync"
+            # 用 git clone 拉取，绕开 raw CDN 的缓存滞后（曾导致旧 jar 覆盖新修复）
+            rm -rf /tmp/bridgerepo
+            git clone --depth 1 https://github.com/manman4055/bridge.git /tmp/bridgerepo
+            cp /tmp/bridgerepo/dist/BridgeSync-Nukkit.jar "$PM/plugins/BridgeSync-Nukkit.jar"
+            cp /tmp/bridgerepo/dist/BridgeSync-Java.jar "$PAPER/plugins/BridgeSync-Java.jar"
+            unzip -l "$PM/plugins/BridgeSync-Nukkit.jar" | grep -q "mappings/java114_states.json" \
+              || echo "WARN: nukkit plugin jar missing mappings/ (stale?)"
+            # 注意：插件解析配置不剥离行内注释，此处必须写纯净的 key: value
+            printf 'mode: client\nhost: 127.0.0.1\nport: 25566\nworld-authority: java\nsync-radius: 3\nadmin-enabled: true\nadmin-password: 123456\n' > "$PM/plugins/BridgeSync/config.yml"
+            printf 'mode: server\nhost: 127.0.0.1\nport: 25566\nworld-authority: java\nsync-radius: 3\n' > "$PAPER/plugins/BridgeSync/config.yml"
+          }
+
+          # ============ mineflayer 本地连通性测试：Java 端 127.0.0.1:25565 ============
+          # 每棒启动后用 mineflayer 机器人连本地 Paper，验证 Java 端可登录进世界，结果回传备份仓库 mf-test.txt
+          mf_local_test() {
+            local out=/tmp/mf_test.log
+            echo "mineflayer local test @ $(date -u '+%FT%TZ') run=$RUN_ID" > "$out"
+            mkdir -p /tmp/mftest && cd /tmp/mftest || return 0
+            if [ ! -d node_modules/mineflayer ]; then
+              npm install mineflayer --no-audit --no-fund --loglevel=error > /tmp/mf_install.log 2>&1 || true
+            fi
+            if [ ! -d node_modules/mineflayer ]; then
+              echo "INSTALL_FAIL (see mf_install.log)" >> "$out"
+              tail -5 /tmp/mf_install.log >> "$out" 2>/dev/null || true
+              put_bk_file "mf-test.txt" "$out" "mineflayer local test" || true
+              return 0
+            fi
+            cat > bot.js <<'MFBOT'
+          const mineflayer = require('mineflayer')
+          const bot = mineflayer.createBot({ host: '127.0.0.1', port: 25565, username: 'MineflayerBot', version: '1.14.4', auth: 'offline' })
+          bot.on('login', () => console.log('[OK] login'))
+          bot.on('spawn', () => { console.log('[OK] spawn pos=' + JSON.stringify(bot.entity.position)); bot.chat('/list') })
+          bot.on('message', (m) => console.log('[CHAT]', m.toString()))
+          bot.on('kicked', (r) => console.log('[KICKED]', r))
+          bot.on('error', (e) => console.log('[ERROR]', e.message))
+          bot.on('end', (r) => { console.log('[END]', r); process.exit(0) })
+          setTimeout(() => { console.log('[DONE] 25s timeout, quit'); bot.quit() }, 25000)
+          MFBOT
+            timeout 40 node bot.js >> "$out" 2>&1 || true
+            put_bk_file "mf-test.txt" "$out" "mineflayer local test" || true
+          }
+
+          # ============ 常驻 mineflayer 机器人：挂在 Java 端，听到聊天回 hi ============
+          # 用户要求：用 mineflayer 挂一个常驻机器人实验 Java 版能力，听到任何聊天就回 hi。
+          # 过滤自己消息防循环，1.5s 冷却防刷屏，断线 5s 自动重连，进程退出由外层循环拉起。
+          start_java_bot() {
+            mkdir -p /tmp/mftest && cd /tmp/mftest || return 0
+            if [ ! -d node_modules/mineflayer ]; then
+              npm install mineflayer --no-audit --no-fund --loglevel=error > /tmp/mf_install.log 2>&1 || true
+            fi
+            if [ ! -d node_modules/mineflayer ]; then
+              echo "javabot: mineflayer install failed" >> /tmp/javabot.log
+              return 0
+            fi
+            cat > javabot.js <<'JAVABOT'
+          const mineflayer = require('mineflayer')
+          let cooldown = 0
+          function connect() {
+            const bot = mineflayer.createBot({ host: '127.0.0.1', port: 25565, username: 'JavaBot', version: '1.14.4', auth: 'offline' })
+            bot.on('login', () => console.log('[JAVABOT] login'))
+            bot.on('spawn', () => console.log('[JAVABOT] spawn pos=' + JSON.stringify(bot.entity.position)))
+            bot.on('chat', (username, message) => {
+              if (username === bot.username) return
+              const now = Date.now()
+              if (now - cooldown < 1500) return
+              cooldown = now
+              console.log('[JAVABOT] heard <' + username + '> ' + message + ' -> hi')
+              bot.chat('hi')
+            })
+            bot.on('kicked', (r) => console.log('[JAVABOT] kicked:', r))
+            bot.on('error', (e) => console.log('[JAVABOT] error:', e.message))
+            bot.on('end', (r) => { console.log('[JAVABOT] end:', r, '-> reconnect 5s'); setTimeout(connect, 5000) })
+          }
+          connect()
+          JAVABOT
+            setsid nohup bash -c 'cd /tmp/mftest; while true; do node javabot.js >> /tmp/javabot.log 2>&1; sleep 5; done' >/dev/null 2>&1 < /dev/null &
+            echo "javabot started pid=$!"
+          }
+
+          # ============ MCPE 参考客户端登录测试：直连 + 走隧道，验证登录链路与 MTU ============
+          # 用与真实客户端同协议的参考客户端（含分片 LOGIN）自动验证：
+          #   [1] 直连 127.0.0.1:19132 —— 基线，服务端本身能否完成登录
+          #   [2] 走 playit 隧道 mtu=1464 —— 复现真实客户端路径
+          #   [3] 若 [2] 失败，用 mtu=1000 重试 —— 判定是否为隧道大包丢失
+          mcpe_local_test() {
+            local out=/tmp/mcpe_test.log
+            echo "MCPE reference client test @ $(date -u '+%FT%TZ') run=$RUN_ID" > "$out"
+            cat > /tmp/mcpe_client.py <<'MCPECLIENT'
+          #!/usr/bin/env python3
+          """Minimal MCPE 0.14 RakNet client matching Nukkit's wire format.
+          Logs every game packet the server sends; unpacks BATCH packets."""
+          import socket, struct, zlib, time, sys
+
+          MAGIC = bytes([0x00,0x02,0x02,0x03,0xfe,0xfe,0xfe,0xfe,0xfd,0xfd,0xfd,0xfd,0x12,0x34,0x56,0x78])
+          SERVER = ('127.0.0.1', 19133)
+          if len(sys.argv) > 1 and ':' in sys.argv[1]:
+              _h, _p = sys.argv[1].rsplit(':', 1)
+              SERVER = (_h, int(_p))
+          elif len(sys.argv) > 1:
+              SERVER = ('127.0.0.1', int(sys.argv[1]))
+          PROTO = 70  # Nukkit ProtocolInfo.CURRENT_PROTOCOL
+          CLIENT_GUID = 0x1122334455667788
+          MTU = int(sys.argv[2]) if len(sys.argv) > 2 else 1464
+          RUN_SEC = int(sys.argv[3]) if len(sys.argv) > 3 else 20
+
+          t0 = time.time()
+          stats = {}
+          GOT = {'handshake': False}
+
+          def log(kind, *args):
+              el = time.time() - t0
+              print(f'[{el:8.3f}] {kind}', *args, flush=True)
+
+          def ltriad(n): return struct.pack('<I', n)[:3]
+          def rtriad(b): return b[0] | (b[1] << 8) | (b[2] << 16)
+
+          sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          sock.bind(('127.0.0.1', 0))
+          sock.settimeout(0.05)
+          MYPORT = sock.getsockname()[1]
+
+          send_seq = 0
+          msg_index = 0
+          order_index = 0
+          split_id = 0
+          pending_acks = set()
+          splits = {}
+
+          def addr_bytes(ip, port):
+              # Nukkit putAddress: version 4, each octet sent as ~octet & 0xff, port raw BE short
+              return bytes([4]) + bytes((~int(x)) & 0xff for x in ip.split('.')) + struct.pack('>H', port)
+
+          def txlog(tag, data):
+              log('TX', tag, f'{len(data)}B', data[:48].hex())
+
+          def send_frame(payload, reliability=3):
+              global send_seq, msg_index, order_index
+              hdr = (reliability << 5)
+              enc = bytes([hdr])
+              enc += struct.pack('>H', (len(payload) << 3) & 0xffff)  # Nukkit length prefix
+              if reliability >= 2 and reliability != 5:
+                  enc += ltriad(msg_index); msg_index += 1
+              if reliability <= 4 and reliability != 2:
+                  enc += ltriad(order_index) + bytes([0]); order_index += 1
+              enc += payload
+              pkt = bytes([0x84]) + ltriad(send_seq) + enc
+              send_seq += 1
+              txlog(f'frame(rel={reliability})', pkt)
+              sock.sendto(pkt, SERVER)
+
+          def send_fragmented(payload, reliability=3):
+              """Split a large payload into hasSplit encapsulated packets.
+              Nukkit EncapsulatedPacket.toBinary split fields: splitCount(4B) splitID(4B) splitIndex(4B), all BE."""
+              global send_seq, msg_index, order_index, split_id
+              # datagram: 1 (0x84) + 3 (seq) + enc header: 1 flags + 2 len + 3 msgIdx + 4 orderIdx/ch + 12 split = 25
+              chunk_size = MTU - 25
+              n = (len(payload) + chunk_size - 1) // chunk_size
+              sid = split_id; split_id += 1
+              log('SPLIT-TX', f'{len(payload)}B -> {n} frags of {chunk_size}B, splitID={sid}')
+              for i in range(n):
+                  frag = payload[i*chunk_size:(i+1)*chunk_size]
+                  hdr = (reliability << 5) | 0x10  # hasSplit flag
+                  enc = bytes([hdr])
+                  enc += struct.pack('>H', (len(frag) << 3) & 0xffff)
+                  if reliability >= 2 and reliability != 5:
+                      enc += ltriad(msg_index); msg_index += 1
+                  if reliability <= 4 and reliability != 2:
+                      enc += ltriad(order_index) + bytes([0]); order_index += 1
+                  enc += struct.pack('>IHI', n, sid, i)  # splitCount(4B) splitID(2B short!) splitIndex(4B)
+                  enc += frag
+                  pkt = bytes([0x84]) + ltriad(send_seq) + enc
+                  send_seq += 1
+                  txlog(f'frag(rel={reliability},i={i})', pkt)
+                  sock.sendto(pkt, SERVER)
+                  time.sleep(0.01)
+
+          def send_acks():
+              global pending_acks
+              if not pending_acks:
+                  return
+              pkts = sorted(pending_acks)
+              body = struct.pack('>H', len(pkts))
+              for s in pkts:
+                  body += bytes([1]) + ltriad(s)   # single-record format
+              txlog('ACK', bytes([0xC0]) + body)
+              sock.sendto(bytes([0xC0]) + body, SERVER)
+              pending_acks = set()
+
+          def send_connected_pong(ping_ts):
+              send_frame(bytes([0x03]) + struct.pack('>q', ping_ts) + struct.pack('>q', int(time.time()*1000)), reliability=0)
+
+          def build_login(username='TestBot'):
+              buf = bytes([0x8f])
+              u = username.encode()
+              buf += struct.pack('>H', len(u)) + u
+              buf += struct.pack('>i', PROTO) + struct.pack('>i', PROTO)
+              buf += struct.pack('>q', CLIENT_GUID)
+              buf += struct.pack('>q', 0x5566778899AABBCC)  # uuid most
+              buf += struct.pack('>q', 0x1122334455667788)  # uuid least
+              buf += struct.pack('>H', 0)                    # serverAddress
+              buf += struct.pack('>H', 0)                    # clientSecret
+              skin = bytes(64*64*4)
+              name = b'Standard_Custom'  # getSkin: string (model name) FIRST, then 2B len + skin data
+              buf += struct.pack('>H', len(name)) + name
+              buf += struct.pack('>H', len(skin)) + skin
+              return buf
+
+          def handle_game(pid, data):
+              stats[pid] = stats.get(pid, 0) + 1
+              if pid == 0x92:  # BATCH: 4B BE length + zlib data
+                  try:
+                      ln = struct.unpack('>I', data[:4])[0]
+                      raw = zlib.decompress(data[4:4+ln])
+                  except Exception as e:
+                      log('BATCH-DECOMPRESS-FAIL', len(data), e)
+                      return
+                  off = 0
+                  inner = []
+                  while off + 4 <= len(raw):
+                      ln = struct.unpack('>I', raw[off:off+4])[0]
+                      off += 4
+                      if off + ln > len(raw):
+                          log('BATCH-TRUNCATED', len(raw), off, ln)
+                          break
+                      inner.append(raw[off:off+ln]); off += ln
+                  for p in inner:
+                      handle_game(p[0], p[1:])
+                  log('BATCH', f'{len(data)}B -> {len(inner)} pkts: ' + ' '.join(f'#{p[0]:02x}({len(p)})' for p in inner))
+                  return
+              if pid == 0x10:
+                  GOT['handshake'] = True
+                  log('SERVER-HANDSHAKE', f'{len(data)}B')
+                  return
+              if pid == 0x00:  # ConnectedPing (encapsulated)
+                  if len(data) >= 9:
+                      ts = struct.unpack('>q', data[1:9])[0]
+                      send_connected_pong(ts)
+                      log('PING', '-> pong sent')
+                  return
+              log('PKT', f'id={pid:#04x} len={len(data)}', data[:64].hex())
+
+          def handle_datagram(data):
+              pid = data[0]
+              if 0x80 <= pid <= 0x8f:
+                  seq = rtriad(data[1:4])
+                  pending_acks.add(seq)
+                  off = 4
+                  while off + 1 <= len(data):
+                      flags = data[off]; off += 1
+                      rel = (flags >> 5) & 0x07
+                      has_split = bool(flags & 0x10)
+                      if off + 2 > len(data): break
+                      ln = struct.unpack('>H', data[off:off+2])[0] >> 3  # Nukkit length prefix
+                      off += 2
+                      if rel > 0:
+                          if rel >= 2 and rel != 5:
+                              off += 3  # messageIndex
+                          if rel <= 4 and rel != 2:
+                              off += 4  # orderIndex + channel
+                      if has_split:
+                          off += 10
+                      payload = data[off:off+ln]
+                      off += ln
+                      if not payload:
+                          break
+                      if has_split:
+                          log('SPLIT-PKT', f'rel={rel} len={ln}')
+                          continue
+                      if payload[0] == 0x8e:  # MCPE 0.14 game packet wrapper
+                          handle_game(payload[1], payload[2:])
+                      else:
+                          handle_game(payload[0], payload[1:])
+                  return
+              elif pid == 0xC0:  # ACK
+                  return
+              elif pid == 0xA0:  # NACK
+                  return
+              else:
+                  log('RAW', f'id={pid:#04x} len={len(data)}')
+
+          def recv_loop(deadline, want=None):
+              while time.time() < deadline:
+                  try:
+                      data, _ = sock.recvfrom(65535)
+                  except socket.timeout:
+                      send_acks()
+                      continue
+                  log('RX', f'{len(data)}B', data[:80].hex())
+                  if want is not None and data[0] == want:
+                      return data
+                  handle_datagram(data)
+                  send_acks()
+              return None
+
+          def main():
+              # OCR1
+              p = bytes([0x05]) + MAGIC + bytes([0x06])
+              txlog('OCR1', p)
+              sock.sendto(p + b'\x00' * (MTU - len(p)), SERVER)
+              r = recv_loop(time.time() + 3, want=0x06)
+              if r is None:
+                  log('FATAL', 'no OCR1 reply'); return
+              log('OCR1-REPLY', r.hex())
+
+              # OCR2
+              p = bytes([0x07]) + MAGIC + addr_bytes('127.0.0.1', SERVER[1]) + struct.pack('>H', MTU) + struct.pack('>q', CLIENT_GUID)
+              txlog('OCR2', p)
+              sock.sendto(p, SERVER)
+              r = recv_loop(time.time() + 3, want=0x08)
+              if r is None:
+                  log('FATAL', 'no OCR2 reply'); return
+              log('OCR2-REPLY', r.hex())
+              # OCR2: id(1)+magic(16)+serverID(8)+addr(7)+mtu(2 BE)
+              if len(r) >= 34:
+                  log('SERVER-MTU', struct.unpack('>H', r[32:34])[0])
+
+              # CLIENT_CONNECT (0x09) encapsulated, reliable ordered
+              cc = bytes([0x09]) + struct.pack('>q', int(time.time()*1000)) + struct.pack('>q', int(time.time()*1000)) + bytes([0])
+              send_frame(cc, reliability=3)
+
+              # wait SERVER_HANDSHAKE (0x10)
+              r = recv_loop(time.time() + 5, want=None)
+              if not GOT['handshake']:
+                  log('FATAL', 'no server handshake'); return
+
+              # CLIENT_HANDSHAKE (0x13)
+              ch = bytes([0x13]) + addr_bytes('127.0.0.1', MYPORT)
+              for _ in range(10):
+                  ch += addr_bytes('127.0.0.1', SERVER[1])
+              ch += struct.pack('>q', int(time.time()*1000)) + struct.pack('>q', int(time.time()*1000))
+              send_frame(ch, reliability=3)
+
+              time.sleep(0.3)
+              # LOGIN (large -> fragmented); MCPE 0.14 wraps game packets with 0x8e
+              lp = build_login()
+              txlog('LOGIN', lp)
+              send_fragmented(b'\x8e' + lp, reliability=3)
+              log('LOGIN-SENT', f'{len(lp)}B')
+
+              # listen for the game packets that follow (START_GAME etc.)
+              end = time.time() + RUN_SEC
+              while time.time() < end:
+                  try:
+                      data, _ = sock.recvfrom(65535)
+                  except socket.timeout:
+                      send_acks()
+                      continue
+                  log('RX', f'{len(data)}B', data[:80].hex())
+                  handle_datagram(data)
+                  send_acks()
+              ok = stats.get(0x95, 0) > 0  # START_GAME received
+              log('RESULT', 'LOGIN_OK' if ok else 'LOGIN_FAIL', 'stats=' + str(stats))
+
+          if __name__ == '__main__':
+              main()
+
+          MCPECLIENT
+            local r1 r2 r3 taddr
+            r1=$(timeout 60 python3 /tmp/mcpe_client.py 127.0.0.1:19132 1464 15 2>&1 | grep '^\[' | tail -4)
+            echo "--- [1] direct 127.0.0.1:19132 mtu=1464 ---" >> "$out"
+            echo "$r1" >> "$out"
+            echo "$r1" | grep -q 'RESULT LOGIN_OK' && echo "[1] DIRECT_OK" >> "$out" || echo "[1] DIRECT_FAIL" >> "$out"
+            taddr=$(grep '^TUNNEL_ADDR=' /tmp/ipc_out.txt 2>/dev/null | head -1 | cut -d= -f2 | cut -d'|' -f1)
+            if [ -n "$taddr" ]; then
+              r2=$(timeout 70 python3 /tmp/mcpe_client.py "$taddr" 1464 25 2>&1 | grep '^\[' | tail -4)
+              echo "--- [2] tunnel $taddr mtu=1464 ---" >> "$out"
+              echo "$r2" >> "$out"
+              if echo "$r2" | grep -q 'RESULT LOGIN_OK'; then
+                echo "[2] TUNNEL_MTU1464_OK" >> "$out"
+              else
+                echo "[2] TUNNEL_MTU1464_FAIL" >> "$out"
+                r3=$(timeout 70 python3 /tmp/mcpe_client.py "$taddr" 1000 25 2>&1 | grep '^\[' | tail -4)
+                echo "--- [3] tunnel $taddr mtu=1000 ---" >> "$out"
+                echo "$r3" >> "$out"
+                echo "$r3" | grep -q 'RESULT LOGIN_OK' && echo "[3] TUNNEL_MTU1000_OK" >> "$out" || echo "[3] TUNNEL_MTU1000_FAIL" >> "$out"
+              fi
+            else
+              echo "[2] NO_TUNNEL_ADDR (skip tunnel test)" >> "$out"
+            fi
+            put_bk_file "mcpe-test.txt" "$out" "mcpe reference client login test" || true
+          }
+
+          # ============ 启动双服务端（先 Paper 后 Nukkit）+ playit ============
+          start_all() {
+            # ===== 真实客户端抓包：抓 loopback 上 UDP 19132 双向包，写 hex 供分析 =====
+            # playit 把玩家流量转发到 127.0.0.1:19132，故在 lo 上抓
+            cat > /tmp/sniff.py << 'SNIFFEOF'
+          import socket, struct, time, binascii
+          try:
+              s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+              s.bind(('lo', 0))
+          except Exception as e:
+              open('/tmp/sniff.log','a').write('SNIFF_BIND_FAIL '+repr(e)+'\n')
+              raise SystemExit
+          def log(msg):
+              try:
+                  with open('/tmp/sniff.log','a') as f:
+                      f.write(msg+'\n')
+              except Exception:
+                  pass
+          def find_ip(pkt):
+              for off in (14, 16, 0, 4, 2):
+                  if len(pkt) < off + 28: continue
+                  if (pkt[off] >> 4) != 4: continue
+                  ihl = (pkt[off] & 0x0f) * 4
+                  if ihl < 20 or len(pkt) < off + ihl + 8: continue
+                  if pkt[off + 9] != 17: continue
+                  return off, ihl
+              return None
+          log('SNIFF_START '+time.strftime('%H:%M:%S')+' (loopback sees each datagram twice: TX+RX)')
+          stats = {}        # key -> [pkts, bytes, last_ts, nonack_dict, hex_logged]
+          silent = set()    # keys already marked silent
+          last_summary = time.time()
+          last_check = time.time()
+          while True:
+              try:
+                  pkt = s.recvfrom(65535)[0]
+              except Exception:
+                  continue
+              r = find_ip(pkt)
+              if not r: continue
+              off, ihl = r
+              src = '.'.join(str(x) for x in pkt[off+12:off+16])
+              dst = '.'.join(str(x) for x in pkt[off+16:off+20])
+              u = off + ihl
+              sport, dport = struct.unpack('!HH', pkt[u:u+4])
+              if 19132 not in (sport, dport): continue
+              payload = pkt[u+8:]
+              now = time.time()
+              key = '%s:%d->%s:%d' % (src, sport, dst, dport)
+              if key not in stats:
+                  stats[key] = [0, 0, now, {}, 0]
+                  log('NEW_FLOW %s %s' % (time.strftime('%H:%M:%S'), key))
+              if key in silent:
+                  log('FLOW_RESUME %s %s (traffic returned)' % (time.strftime('%H:%M:%S'), key))
+                  silent.discard(key)
+              st = stats[key]
+              st[0] += 1; st[1] += len(payload); st[2] = now
+              if dport == 19132 and payload:
+                  b0 = payload[0]
+                  if b0 not in (0xc0, 0xc1):
+                      st[3][b0] = st[3].get(b0, 0) + 1
+                      if st[4] < 300:
+                          st[4] += 1
+                          log('C2S %s %s b0=0x%02x len=%d %s' % (
+                              time.strftime('%H:%M:%S'), key, b0, len(payload),
+                              binascii.hexlify(payload[:60]).decode()))
+              if now - last_summary >= 10:
+                  last_summary = now
+                  parts = []
+                  for k, v in stats.items():
+                      parts.append('%s pkts=%d bytes=%d last=%.0fsago nonack=%s' % (
+                          k, v[0], v[1], now - v[2],
+                          ','.join('0x%02x:%d' % (a, b) for a, b in sorted(v[3].items())) or '-'))
+                  log('SUMMARY %s | %s' % (time.strftime('%H:%M:%S'), ' || '.join(parts)))
+              if now - last_check >= 5:
+                  last_check = now
+                  for k, v in stats.items():
+                      if k not in silent and now - v[2] >= 20:
+                          silent.add(k)
+                          log('FLOW_SILENT %s %s no packet for >=20s (client or path went quiet)' % (time.strftime('%H:%M:%S'), k))
+          SNIFFEOF
+            sudo rm -f /tmp/sniff.log
+            sudo nohup python3 /tmp/sniff.py >/tmp/sniff.err 2>&1 &
+            sleep 1
+            # ===== 1) 先启动 Paper 1.14.4（BridgeSync 同步链路的服务端，监听 25566）=====
+            rm -f /tmp/paper.fifo && mkfifo /tmp/paper.fifo
+            cd "$PAPER"
+            nohup "$JAVA" -Xms512M -Xmx2048M -jar paper-1.14.4.jar nogui < /tmp/paper.fifo > /tmp/paper.log 2>&1 &
+            PVR=$!
+            exec 8>/tmp/paper.fifo 2>/dev/null || true
+            echo "Paper PID=$PVR，等待启动（首次生成世界需 1-3 分钟）..."
+            for i in $(seq 1 60); do
+              grep -aq "Done (" /tmp/paper.log 2>/dev/null && break
+              kill -0 "$PVR" 2>/dev/null || { echo "⚠ Paper 意外退出:"; tail -20 /tmp/paper.log; break; }
+              sleep 5
+            done
+            echo "--- Paper 启动日志 ---"
+            grep -aiE "Done \(|ERROR|Fatal|Exception" /tmp/paper.log | tail -5 || true
+
+            # ===== 2) 再启动 Nukkit 0.14.3（BridgeSync 客户端，主动连 127.0.0.1:25566）=====
+            # 用 FIFO 作为控制台输入（常驻写端 fd 9）：
+            # 后续可随时发 save / stop，让服务端优雅存盘（玩家位置/背包 + 世界）。
+            rm -f /tmp/nuk.fifo && mkfifo /tmp/nuk.fifo
+            cd "$PM"
+            nohup "$JAVA" -jar Nukkit-0.14.3.jar < /tmp/nuk.fifo > /tmp/pm.log 2>&1 &
+            SVR=$!
+            exec 9>/tmp/nuk.fifo 2>/dev/null || true
+            echo "Nukkit PID=$SVR，等待启动..."
+            for i in $(seq 1 24); do
+              grep -aq "Done (" /tmp/pm.log 2>/dev/null && break
+              kill -0 "$SVR" 2>/dev/null || { echo "⚠ Nukkit 意外退出:"; tail -20 /tmp/pm.log; break; }
+              sleep 5
+            done
+            echo "--- Nukkit 启动日志 ---"
+            grep -aiE "Done \(|BridgeSync|ERROR|Fatal" /tmp/pm.log | tail -8 || true
+            echo "--- 同步链路状态（25566 应为 LISTEN，两端应有 BridgeSync 已启用）---"
+            ss -ltn 2>/dev/null | grep -q 25566 && echo "SYNC_OK: 25566 监听中" || echo "SYNC_WARN: 25566 未监听"
+            grep -a "BridgeSync" /tmp/paper.log /tmp/pm.log 2>/dev/null | tail -6 || true
+
+            # ===== OpenFrp 隧道（frpc 远程配置模式：-u 访问密钥 -p 隧道ID）=====
+            # 凭据存私有存档仓 openfrp.secret（OPENFRP_TOKEN=... / OPENFRP_TUNNEL_ID=...）
+            OF_SECRET=""
+            for _ofi in 1 2 3; do
+              OF_SECRET=$(curl -s --max-time 30 -H "Authorization: Bearer ${DISPATCH_TOKEN:-${GH_TOKEN}}" -H "Accept: application/vnd.github.raw" \
+                "https://api.github.com/repos/manman4055/ai-terminal-save-backup/contents/openfrp.secret?ref=main" 2>/dev/null || true)
+              if [ -n "$OF_SECRET" ]; then break; fi
+              echo "OF_SECRET 第 ${_ofi} 次取空，重试"; sleep 3
+            done
+            OF_TOKEN=$(echo "$OF_SECRET" | (grep '^OPENFRP_TOKEN=' || true) | (cut -d= -f2 || true) | (tr -d '\r\n ' || true))
+            OF_TUNNEL=$(echo "$OF_SECRET" | (grep '^OPENFRP_TUNNEL_ID=' || true) | (cut -d= -f2 || true) | (tr -d '\r\n ' || true))
+            if [ -n "$OF_TOKEN" ] && [ -n "$OF_TUNNEL" ]; then
+              # frpc 获取：优先从私有存档仓恢复备用副本；镜像站下载仅作兜底（对运行器 IP 常不可达，且需解包 gzip 层）
+              OF_BIN="$WORK/frpc"
+              rm -f "$OF_BIN"
+              curl -s --max-time 120 -H "Authorization: Bearer ${DISPATCH_TOKEN:-${GH_TOKEN}}" -H "Accept: application/vnd.github.raw" \
+                -o "$OF_BIN" "https://api.github.com/repos/manman4055/ai-terminal-save-backup/contents/frpc.bin?ref=main" || true
+              if ! head -c4 "$OF_BIN" 2>/dev/null | grep -q ELF; then
+                echo "私有仓恢复 frpc 失败，尝试镜像站下载"
+                _reg="https://docker.1panel.live"
+                _idx=$(curl -s --max-time 30 -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" "$_reg/v2/openfrp/frpc/manifests/latest" || true)
+                _amd=$(echo "$_idx" | python3 -c "import sys,json;idx=json.load(sys.stdin);print(next(m['digest'] for m in idx['manifests'] if m.get('platform',{}).get('os')=='linux' and m.get('platform',{}).get('architecture')=='amd64'))" 2>/dev/null || true)
+                if [ -n "$_amd" ]; then
+                  _mf=$(curl -s --max-time 30 -H "Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" "$_reg/v2/openfrp/frpc/manifests/$_amd" || true)
+                  _big=$(echo "$_mf" | python3 -c "import sys,json;mf=json.load(sys.stdin);ls=mf['layers'];print(max(ls,key=lambda l:l['size'])['digest'])" 2>/dev/null || true)
+                  if [ -n "$_big" ]; then
+                    curl -sL --max-time 120 -A "docker/24.0.0" -o /tmp/frpc.layer "$_reg/v2/openfrp/frpc/blobs/$_big" || true
+                    tar -xzf /tmp/frpc.layer -C /tmp bin/frpc 2>/dev/null && mv /tmp/bin/frpc "$OF_BIN" || true
+                  fi
+                fi
+              fi
+              if head -c4 "$OF_BIN" 2>/dev/null | grep -q ELF; then
+                chmod +x "$OF_BIN"
+                cd "$WORK"
+                setsid nohup "$OF_BIN" -n -u "$OF_TOKEN" -p "$OF_TUNNEL" > /tmp/frpc.log 2>&1 < /dev/null &
+                sleep 6
+                if grep -aq "启动成功" /tmp/frpc.log; then
+                  echo "OpenFrp 隧道已启动: $(grep -aoE '[a-z0-9.-]+:[0-9]+' /tmp/frpc.log | grep -v 8120 | head -1)"
+                else
+                  echo "⚠ OpenFrp 隧道启动异常:"; tail -8 /tmp/frpc.log
+                fi
+              else
+                echo "⚠ frpc 获取失败，OpenFrp 隧道未启动"
+              fi
+            else
+              echo "未配置 OpenFrp 凭据（存档仓 openfrp.secret），跳过 frpc"
+            fi
+
+            # ===== playit 旧隧道已弃用（唯一隧道为 OpenFrp），整段跳过以加速启动 =====
+            echo "playit 旧隧道已弃用，跳过（当前隧道: OpenFrp kr-nc-bgp-1.ofalias.net:24530）"
+            write_bk connection.txt "openfrp_udp: kr-nc-bgp-1.ofalias.net:24530\nupdated: $(date -u +%FT%TZ)\n" || true
+            write_diag || true
+          }
+
+          # ============ 服务循环：备份 + 守护 + 交接检测 ============
+          service_loop() {
+            START_TS=$(date +%s)
+            DISPATCHED=false
+            TICK=0
+            echo "===== 进入服务循环（${CYCLE_SEC}s 后交接，每 30 分钟备份一次） ====="
+            while true; do
+              sleep 20
+              TICK=$((TICK + 1))
+              if ! kill -0 "$PVR" 2>/dev/null; then
+                echo "Paper 意外退出，自动重启..."
+                cd "$PAPER" && nohup "$JAVA" -Xms512M -Xmx2048M -jar paper-1.14.4.jar nogui < /tmp/paper.fifo >> /tmp/paper.log 2>&1 &
+                PVR=$!
+              fi
+              if ! kill -0 "$SVR" 2>/dev/null; then
+                echo "Nukkit 意外退出，自动重启..."
+                cd "$PM" && nohup "$JAVA" -jar Nukkit-0.14.3.jar < /tmp/nuk.fifo >> /tmp/pm.log 2>&1 &
+                SVR=$!
+              fi
+              # 每 90 次 × 20 秒 = 1800 秒 = 30 分钟备份一次
+              if [ $((TICK % 90)) -eq 0 ]; then
+                backup_world
+                echo "存档已备份（30 分钟） $(date -u +%H:%M:%S)"
+              fi
+
+              # 每 6 次 × 20 秒 = 120 秒，写完整诊断到仓库（进程/端口/双日志），用于定位"能 ping 进不去"
+              if [ $((TICK % 6)) -eq 0 ]; then
+                write_diag || true
+              fi
+
+              # 认领模式：用户在浏览器完成认领后，playit 会把密钥写入 secret 文件。
+              # 发现即上传到私有存档仓库（只传一次），下一棒就能自动恢复密钥、走正常隧道链路。
+              if [ ! -f /tmp/secret_uploaded ] && [ -s "$WORK/playit.secret" ]; then
+                echo "检测到 playit 密钥已生成（认领完成），上传到存档仓库..."
+                put_save_file "playit.secret" "$WORK/playit.secret" "claimed playit secret" && touch /tmp/secret_uploaded || true
+              fi
+
+              # 检测是否有就绪的下一棒
+              READY=$(get_field ready)
+              if [ -n "$READY" ] && [ "$READY" != "$RUN_ID" ]; then
+                echo "检测到下一棒 $READY 已就绪，执行秒级交接..."
+                # 先让两个服务端把在线玩家存盘，再备份（含双端世界），最后优雅停服
+                console_cmd save-all || true
+                sleep 2
+                backup_world
+                set_handoff "$READY" ""
+                pkill -f playit 2>/dev/null || true
+                # stop 命令走 forceShutdown：逐个 Player.close→save，并保存/卸载世界
+                console_cmd stop || true
+                for i in $(seq 1 12); do
+                  { kill -0 "$SVR" 2>/dev/null || kill -0 "$PVR" 2>/dev/null; } || break
+                  sleep 1
+                done
+                kill "$SVR" "$PVR" 2>/dev/null || true
+                # 停服后再补一次存档：stop 已把玩家位置/背包/世界全部落盘，
+                # 这一份才是玩家重连不回出生点的最终保证。
+                sleep 2
+                backup_world || true
+                exit 0
+              fi
+
+              # 到点发指令拉起下一棒（提前 5 分钟）；失败则下轮重试，不因单次失败断链
+              ELAPSED=$(( $(date +%s) - START_TS ))
+              if [ "$ELAPSED" -ge "$HANDOFF_AT" ] && [ "$DISPATCHED" = false ]; then
+                echo "提前 5 分钟，拉起下一棒..."
+                HTTP=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+                  -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+                  -H "Accept: application/vnd.github+json" "$DISPATCH_URL" \
+                  -d '{"ref":"main","inputs":{"reason":"relay"}}' || echo "000")
+                if [ "$HTTP" = "204" ]; then
+                  echo "下一棒拉取成功 (HTTP $HTTP)"
+                  DISPATCHED=true
+                else
+                  echo "⚠ 下一棒拉取失败 (HTTP $HTTP)，20 秒后重试"
+                fi
+              fi
+              # 兜底：跑满 3 小时 05 分还没交接，强制再拉一次（防止 dispatch 偶发失败导致断链）
+              if [ "$ELAPSED" -ge 11100 ]; then
+                echo "⚠ 已运行超 3 小时 05 分仍未交接，强制再拉下一棒"
+                curl -s -o /dev/null -X POST -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+                  -H "Accept: application/vnd.github+json" "$DISPATCH_URL" \
+                  -d '{"ref":"main","inputs":{"reason":"relay-force"}}' || true
+              fi
+            done
+          }
+
+          # ================= SSH 应急门（cloudflared 临时隧道 → 本机 22）=================
+          sudo apt-get install -y openssh-server > /tmp/apt.log 2>&1 || true
+          sudo mkdir -p /run/sshd
+          mkdir -p /home/runner/.ssh && chmod 700 /home/runner/.ssh
+          cat >> /home/runner/.ssh/authorized_keys <<'PUBKEY'
+          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOkc35ybJpMyBcBmXIYuH5nZKQIVKbNs6P50r+Y63uoH
+          PUBKEY
+          chmod 600 /home/runner/.ssh/authorized_keys
+          sudo /usr/sbin/sshd
+          echo "sshd: $(pgrep -c sshd || echo 0) procs" > /tmp/door.txt
+          curl -sL --max-time 120 -o /tmp/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" || true
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url tcp://localhost:22 --no-autoupdate > /tmp/cf.log 2>&1 &
+          CF_URL=""
+          for i in $(seq 1 24); do
+            sleep 5
+            CF_URL=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log 2>/dev/null | head -1 || true)
+            if [ -n "$CF_URL" ]; then break; else true; fi
+          done
+          {
+            echo "run_id: ${GITHUB_RUN_ID}"
+            echo "updated: $(date -u '+%FT%TZ')"
+            echo "tunnel_url: ${CF_URL}"
+          } > /tmp/door.txt
+          put_bk_file "cf-door.txt" /tmp/door.txt "cf tunnel door" || true
+          echo "door: ${CF_URL}"
+
+          # ================= 主流程：判定角色 =================
+          ACTIVE=$(get_field active)
+          NOW=$(date +%s)
+          ROLE="serving"
+
+          if [ -z "$ACTIVE" ]; then
+            echo "无活跃实例，本实例直接服务"
+          elif [ "$ACTIVE" = "$RUN_ID" ]; then
+            echo "本实例已是活跃实例"
+          elif ! run_alive "$ACTIVE"; then
+            echo "原活跃实例 $ACTIVE 已失效，本实例接管"
+          else
+            ROLE="standby"
+            echo "已有活跃实例 $ACTIVE，本实例进入准备模式"
+          fi
+
+          if [ "$ROLE" = "serving" ]; then
+            set_handoff "$RUN_ID" ""
+            echo "===== 部署中 ====="
+            deploy_all
+            restore_world
+            # 区块平滑加载（防进服瞬间卡死/app崩溃）：存档恢复后强制覆盖旧配置
+            grep -q '^chunk-sending:' "$PM/nukkit.yml" || printf "\nchunk-sending:\n  per-tick: 1\n  spawn-threshold: 16\n" >> "$PM/nukkit.yml"
+            sed -i 's/^  per-tick:.*/  per-tick: 1/; s/^  spawn-threshold:.*/  spawn-threshold: 16/' "$PM/nukkit.yml" 2>/dev/null || true
+            echo "===== 启动服务器 ====="
+            start_all
+            mcpe_local_test || true
+            start_java_bot
+            service_loop
+          else
+            # 准备模式：后台部署，不占用 playit
+            echo "===== 准备模式：后台部署 ====="
+            deploy_all
+            restore_world
+            # 宣告就绪
+            set_handoff "$ACTIVE" "$RUN_ID"
+            echo "已就绪，等待活跃实例移交..."
+            # 等待自己成为 active（最多等 10 分钟）
+            # 注意：接管判断必须基于"当前 active 实例是否还活着"，
+            # 不能只看自己进场时记下的旧 active —— 否则多个 standby 会同时误判接管、互相抢服务端。
+            for i in $(seq 1 120); do
+              CUR=$(get_field active)
+              [ "$CUR" = "$RUN_ID" ] && break
+              # 当前 active 已消失（且不是别人在服务）→ 接管
+              if [ -n "$CUR" ] && ! run_alive "$CUR"; then
+                echo "当前 active $CUR 已挂，强制接管"
+                set_handoff "$RUN_ID" ""
+                break
+              fi
+              if [ -z "$CUR" ]; then
+                echo "无 active 实例，接管"
+                set_handoff "$RUN_ID" ""
+                break
+              fi
+              sleep 5
+            done
+            # 接管：重新拉最新存档后秒级启动
+            echo "===== 接管：秒级启动 ====="
+            restore_world
+            # 区块平滑加载（防进服瞬间卡死/app崩溃）：存档恢复后强制覆盖旧配置
+            grep -q '^chunk-sending:' "$PM/nukkit.yml" || printf "\nchunk-sending:\n  per-tick: 1\n  spawn-threshold: 16\n" >> "$PM/nukkit.yml"
+            sed -i 's/^  per-tick:.*/  per-tick: 1/; s/^  spawn-threshold:.*/  spawn-threshold: 16/' "$PM/nukkit.yml" 2>/dev/null || true
+            start_all
+            mf_local_test
+            mcpe_local_test || true
+            start_java_bot
+            set_handoff "$RUN_ID" ""
+            service_loop
+          fi
+
+      - name: 收尾上传存档到 Actions 官方产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: world-backup-${{ github.run_id }}
+          path: /tmp/mc-world.pack
+          retention-days: 5
+          if-no-files-found: ignore

@@ -1,0 +1,67 @@
+name: ssh-door
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  door:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: open ssh door via cloudflare quick tunnel
+        run: |
+          set -uo pipefail
+          BK="https://api.github.com/repos/manman4055/ai-terminal-backup/contents"
+          put() {
+            local path="$1" file="$2" msg="$3"
+            local sha
+            sha=$(curl -s --max-time 20 -H "Authorization: Bearer ${GH_TOKEN}" "${BK}/${path}" \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('sha','') if isinstance(d,dict) else '')" 2>/dev/null || true)
+            python3 - "$file" "$msg" "${sha}" <<'PYEOF' > /tmp/p.json
+          import base64, json, sys
+          path, msg, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = base64.b64encode(open(path,'rb').read()).decode()
+          payload = {'message': msg, 'content': data}
+          if sha:
+              payload['sha'] = sha
+          print(json.dumps(payload))
+          PYEOF
+            curl -s --max-time 20 -X PUT -H "Authorization: Bearer ${GH_TOKEN}" "${BK}/${path}" \
+              --data-binary @/tmp/p.json > /dev/null || true
+          }
+          # 1) sshd：密钥认证（公钥公开无妨），监听 22
+          sudo apt-get install -y openssh-server > /tmp/apt.log 2>&1 || true
+          sudo mkdir -p /run/sshd
+          mkdir -p /home/runner/.ssh && chmod 700 /home/runner/.ssh
+          cat >> /home/runner/.ssh/authorized_keys <<'PUBKEY'
+          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOkc35ybJpMyBcBmXIYuH5nZKQIVKbNs6P50r+Y63uoH
+          PUBKEY
+          chmod 600 /home/runner/.ssh/authorized_keys
+          sudo /usr/sbin/sshd
+          echo "sshd: $(pgrep -c sshd || echo 0) procs" > /tmp/door.txt
+          # 2) cloudflared 临时隧道 → 本机 22
+          curl -sL --max-time 120 -o /tmp/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" || true
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url tcp://localhost:22 --no-autoupdate > /tmp/cf.log 2>&1 &
+          CF_URL=""
+          for i in $(seq 1 24); do
+            sleep 5
+            CF_URL=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log 2>/dev/null | head -1 || true)
+            if [ -n "$CF_URL" ]; then break; else true; fi
+          done
+          {
+            echo "run_id: ${GITHUB_RUN_ID}"
+            echo "updated: $(date -u '+%FT%TZ')"
+            echo "tunnel_url: ${CF_URL}"
+            echo "--- cf.log tail ---"
+            tail -25 /tmp/cf.log 2>/dev/null || true
+          } > /tmp/door.txt
+          put "cf-door.txt" /tmp/door.txt "cf tunnel door"
+          echo "door: ${CF_URL}"
+          # 保持会话存活
+          sleep 3600

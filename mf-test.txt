@@ -1,0 +1,7 @@
+mineflayer local test @ 2026-12-24T12:48:13Z run=51587538205
+[OK] login
+[CHAT] MineflayerBot joined the game
+[OK] spawn pos={"x":-12.5,"y":71,"z":-185.5}
+[CHAT] I'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error.
+[DONE] 25s timeout, quit
+[END] disconnect.quitting

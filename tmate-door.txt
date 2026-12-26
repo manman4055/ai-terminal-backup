@@ -1,0 +1,24 @@
+run_id: 51779502097
+updated: 2026-12-25T11:43:02Z
+session: 
+--- tmate.log tail ---
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
+ssh.tmate.io lookup failure. Retrying in 2 seconds (nodename nor servname provided, or not known)
