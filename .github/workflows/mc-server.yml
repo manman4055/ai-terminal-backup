@@ -1243,6 +1243,7 @@ jobs:
           service_loop() {
             START_TS=$(date +%s)
             DISPATCHED=false
+            DISPATCH_FAILS=0
             TICK=0
             echo "===== 进入服务循环（${CYCLE_SEC}s 后交接，每 30 分钟备份一次） ====="
             while true; do
@@ -1316,11 +1317,28 @@ jobs:
                 fi
               fi
               # 兜底：跑满 3 小时 05 分还没交接，强制再拉一次（防止 dispatch 偶发失败导致断链）
-              if [ "$ELAPSED" -ge 11100 ]; then
+              # 三重守卫，杜绝风暴：
+              # 1) DISPATCHED=false：本棒尚未成功派发过下一棒，避免每 20 秒重复拉起（风暴根因）
+              # 2) FRD_READY 非空且非本棒：确有就绪的下一棒时才强制派发，无就绪棒时本棒继续值守
+              # 3) DISPATCH_FAILS 退避：连续失败 ≤5 次后停止派发，防止派发端异常时无限重试
+              FRD_READY=$(get_field ready)
+              if [ "$ELAPSED" -ge 11100 ] && [ "$DISPATCHED" = false ] && [ -n "$FRD_READY" ] && [ "$FRD_READY" != "$RUN_ID" ]; then
                 echo "⚠ 已运行超 3 小时 05 分仍未交接，强制再拉下一棒"
-                curl -s -o /dev/null -X POST -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+                HTTP=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+                  -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
                   -H "Accept: application/vnd.github+json" "$DISPATCH_URL" \
-                  -d '{"ref":"main","inputs":{"reason":"relay-force"}}' || true
+                  -d '{"ref":"main","inputs":{"reason":"relay-force"}}' || echo "000")
+                if [ "$HTTP" = "204" ]; then
+                  echo "下一棒强制拉取成功 (HTTP $HTTP)"
+                  DISPATCHED=true
+                  DISPATCH_FAILS=0
+                else
+                  echo "⚠ 强制拉取失败 (HTTP $HTTP)，已累计 $DISPATCH_FAILS 次，20 秒后重试"
+                  DISPATCH_FAILS=$((DISPATCH_FAILS+1))
+                  if [ "$DISPATCH_FAILS" -ge 5 ]; then
+                    echo "⚠ 派发连续失败 $DISPATCH_FAILS 次，停止接力派发，本棒继续值守并每轮写诊断"
+                  fi
+                fi
               fi
             done
           }
