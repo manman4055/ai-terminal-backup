@@ -1,1 +1,1 @@
-openfrp_udp: kr-nc-bgp-1.ofalias.net:24530\nupdated: 2026-12-26T19:41:02Z\n
+openfrp_udp: kr-nc-bgp-1.ofalias.net:24530\nupdated: 2026-12-26T19:41:32Z\n
