@@ -177,6 +177,8 @@ jobs:
               "run_id": os.environ.get("GITHUB_RUN_ID", ""),
               "java_procs": cmd("pgrep -af 'java.*(Nukkit|paper)' || true"),
               "playit_procs": cmd("pgrep -af '[p]layit' || true"),
+              "frpc_procs": cmd("pgrep -af '[f]rpc' || true"),
+              "frpc_log_tail": tail("/tmp/frpc.log", 20),
               "udp_listen": cmd("ss -lunp 2>/dev/null | grep -E '19132|19133' || true"),
               "tcp_listen": cmd("ss -ltnp 2>/dev/null | grep -E '25565|25566' || true"),
               "sync_link": cmd("grep -a 'BridgeSync' /tmp/pm.log | tail -4; grep -a 'BridgeSync' /tmp/paper.log | tail -4; echo '--- chunk-broadcast ---'; grep -aE '区块广播|应用区块失败' /tmp/pm.log | tail -8; echo '--- bedrock-join ---'; grep -a 'YUMAN' /tmp/pm.log | tail -6"),
