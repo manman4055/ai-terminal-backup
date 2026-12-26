@@ -1,7 +1,7 @@
 {
- "updated": "2026-12-26T20:21:54Z",
+ "updated": "2026-12-26T20:23:57Z",
  "run_id": "52001813141",
- "java_procs": "2381 /home/runner/workspace/jre8/bin/java -Xms512M -Xmx2048M -jar paper-1.14.4.jar nogui\n2436 /home/runner/workspace/jre8/bin/java -jar Nukkit-0.14.3.jar\n3455 /bin/sh -c pgrep -af 'java.*(Nukkit|paper)' || true",
+ "java_procs": "2381 /home/runner/workspace/jre8/bin/java -Xms512M -Xmx2048M -jar paper-1.14.4.jar nogui\n2436 /home/runner/workspace/jre8/bin/java -jar Nukkit-0.14.3.jar\n3576 /bin/sh -c pgrep -af 'java.*(Nukkit|paper)' || true",
  "playit_procs": "",
  "udp_listen": "UNCONN 0      0                    *:19132            *:*    users:((\"java\",pid=2436,fd=17))      ",
  "tcp_listen": "LISTEN 0      4096               *:25565            *:*    users:((\"java\",pid=2381,fd=30))      ",
