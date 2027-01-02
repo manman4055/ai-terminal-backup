@@ -1,0 +1,111 @@
+name: 每小时清理 - 压平历史 + 清旧备份旧产物
+
+# 用户约定（2026-12-26）：
+# 1. 每小时检查并删掉没用的旧提交（压平历史，只留最新文件树）
+# 2. 备份走 Actions 官方产物（由 mc-server.yml 收尾步骤上传）
+# 3. 私有存档仓只留最近 5-10 份时间戳备份（mc-server.yml 每次备份后自剪到 8 份）
+# 4. 备份仓库总量不超过 1GB（超 900MB 自动缩到 4 份）
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SV_TOKEN: ${{ secrets.DISPATCH_TOKEN }}   # 跨仓写私有存档仓需要 PAT，github.token 只作用于本仓
+      BK_REPO: manman4055/ai-terminal-backup
+      SV_REPO: manman4055/ai-terminal-save-backup
+    steps:
+      - name: 清理旧备份与旧产物，压平两仓历史
+        run: |
+          set -uo pipefail
+          api() { curl -s -H "Authorization: Bearer ${GH_TOKEN}" "$@"; }
+          api_sv() { curl -s -H "Authorization: Bearer ${SV_TOKEN}" "$@"; }
+
+          echo "===== 1. 清理私有存档仓旧的世界备份（保留最近 8 份，总量超 900MB 缩到 4 份）====="
+          api_sv "https://api.github.com/repos/${SV_REPO}/contents/worlds" \
+            | python3 -c "
+          import sys, json
+          try:
+              items = json.load(sys.stdin)
+          except Exception:
+              items = []
+          if isinstance(items, dict):
+              items = []
+          files = sorted([i for i in items if isinstance(i, dict) and i.get('type') == 'file' and i.get('name','').startswith('dual-')], key=lambda i: i['name'])
+          total = sum(i.get('size', 0) for i in files)
+          keep_n = 8 if total <= 900 * 1024 * 1024 else 4
+          print(f'现有 {len(files)} 份，共 {total/1048576:.0f}MB，保留 {keep_n} 份', file=sys.stderr)
+          for i in files[:-keep_n] if len(files) > keep_n else []:
+              print(i['name'] + ' ' + i['sha'])
+          " | while read -r wname wsha; do
+              [ -n "${wsha:-}" ] || continue
+              api_sv -X DELETE "https://api.github.com/repos/${SV_REPO}/contents/worlds/${wname}" \
+                -d "{\"message\":\"prune old world backup\",\"sha\":\"${wsha}\"}" > /dev/null
+              echo "已清理 worlds/${wname}"
+            done
+
+          echo "===== 2. 清理公开仓旧 Actions 产物（保留最近 3 个 run 的）====="
+          api "https://api.github.com/repos/${BK_REPO}/actions/artifacts?per_page=100" \
+            | python3 -c "
+          import sys, json
+          try:
+              d = json.load(sys.stdin)
+          except Exception:
+              d = {}
+          arts = sorted(d.get('artifacts', []), key=lambda a: a.get('created_at',''), reverse=True)
+          print(f'现有 {len(arts)} 个产物')
+          for a in arts[3:]:
+              print(str(a['id']))
+          " | while read -r aid; do
+              case "${aid:-}" in ''|*[!0-9]*) echo "$aid"; continue ;; esac
+              api -X DELETE "https://api.github.com/repos/${BK_REPO}/actions/artifacts/${aid}" > /dev/null
+              echo "已删除产物 ${aid}"
+            done
+
+          echo "===== 3. 压平两个仓库的 git 历史（孤儿提交强推，文件树不变）====="
+          flatten() {
+            local repo="$1" i ref head_sha tree_sha orphan cur tok
+            if [ "$repo" = "${SV_REPO}" ]; then tok="${SV_TOKEN}"; else tok="${GH_TOKEN}"; fi
+            for i in 1 2 3; do
+              head_sha=$(curl -s -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${repo}/git/ref/heads/main" \
+                | python3 -c "import sys,json;print(json.load(sys.stdin)['object']['sha'])" 2>/dev/null) || { echo "${repo}: 读 ref 失败"; return 1; }
+              tree_sha=$(curl -s -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${repo}/git/commits/${head_sha}" \
+                | python3 -c "import sys,json;print(json.load(sys.stdin)['tree']['sha'])" 2>/dev/null) || { echo "${repo}: 读 commit 失败"; return 1; }
+              orphan=$(curl -s -X POST -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${repo}/git/commits" \
+                -d "{\"message\":\"hourly history flatten (keep latest tree)\",\"tree\":\"${tree_sha}\",\"parents\":[]}" \
+                | python3 -c "import sys,json;print(json.load(sys.stdin).get('sha',''))" 2>/dev/null)
+              [ -n "$orphan" ] || { echo "${repo}: 创建孤儿提交失败"; return 1; }
+              cur=$(curl -s -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${repo}/git/ref/heads/main" \
+                | python3 -c "import sys,json;print(json.load(sys.stdin)['object']['sha'])" 2>/dev/null)
+              if [ "$cur" = "$head_sha" ]; then
+                curl -s -X PATCH -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${repo}/git/refs/heads/main" \
+                  -d "{\"sha\":\"${orphan}\",\"force\":true}" > /dev/null
+                echo "${repo}: 历史已压平 -> ${orphan}"
+                return 0
+              fi
+              echo "${repo}: 压平期间有新提交，重试 ${i}/3"
+              sleep 3
+            done
+            echo "${repo}: 重试 3 次仍未压平，留待下一轮"
+            return 1
+          }
+
+          flatten "${SV_REPO}" || true
+          flatten "${BK_REPO}" || true
+
+          echo "===== 4. 收尾状态 ====="
+          for r in "${BK_REPO}" "${SV_REPO}"; do
+            if [ "$r" = "${SV_REPO}" ]; then tok="${SV_TOKEN}"; else tok="${GH_TOKEN}"; fi
+            n=$(curl -s -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${r}/commits?per_page=5" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
+            sz=$(curl -s -H "Authorization: Bearer ${tok}" "https://api.github.com/repos/${r}" | python3 -c "import sys,json;print(round(json.load(sys.stdin).get('size',0)/1048576,2))" 2>/dev/null)
+            echo "${r}: 最近提交数(最多5)=${n} 平台统计体积=${sz}GB"
+          done
